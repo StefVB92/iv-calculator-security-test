@@ -1,0 +1,15 @@
+name: I19 D9.2 runner diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  runner:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm runner started
+        run: echo "D9.2 runner diagnostic OK"
