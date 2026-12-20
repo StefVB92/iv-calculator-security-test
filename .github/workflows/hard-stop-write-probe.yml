@@ -1,0 +1,132 @@
+name: I19 D9.2 hard-stop write probe
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: i19-d92-security-test
+  cancel-in-progress: false
+
+jobs:
+  hard-stop:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        include:
+          - writer: IV
+            environment: iv-security-test
+            app_id: '6313361'
+            installation: '195278313'
+            secret_name: IV_SECURITY_TEST_PRIVATE_KEY
+          - writer: XP
+            environment: xp-security-test
+            app_id: '6313365'
+            installation: '195278663'
+            secret_name: XP_SECURITY_TEST_PRIVATE_KEY
+    environment: ${{ matrix.environment }}
+    steps:
+      - name: Mint a repository-only test token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.app_id }}
+          private-key: ${{ secrets[matrix.secret_name] }}
+          permission-contents: write
+      - name: Verify hard stop rejects synthetic writes
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          INSTALLATION: ${{ steps.app.outputs.installation-id }}
+          EXPECTED_INSTALLATION: ${{ matrix.installation }}
+          WRITER: ${{ matrix.writer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          env = os.environ
+          repo = 'StefVB92/iv-calculator-security-test'
+          repo_id = 1504429199
+          expected = {'IV': '195278313', 'XP': '195278663'}
+          writer = env['WRITER']
+          if env['GITHUB_REPOSITORY'] != repo or env['GITHUB_REF'] != 'refs/heads/main' or env['GITHUB_ACTOR'] != 'StefVB92':
+              raise SystemExit('Unexpected sandbox context')
+          if env['GITHUB_REPOSITORY_ID'] != str(repo_id):
+              raise SystemExit('Unexpected repository ID')
+          if expected.get(writer) != env['EXPECTED_INSTALLATION'] or env['INSTALLATION'] != expected.get(writer):
+              raise SystemExit('Unexpected installation')
+          token = env['APP_TOKEN']
+          if not token:
+              raise SystemExit('Missing token')
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def request(method, path, data=None):
+              req = urllib.request.Request('https://api.github.com/' + path,
+                  data=json.dumps(data).encode() if data is not None else None, method=method,
+                  headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with client.open(req, timeout=15) as result:
+                      return result.status, json.load(result)
+              except urllib.error.HTTPError as error:
+                  try:
+                      payload = json.load(error)
+                  except (ValueError, OSError):
+                      payload = {}
+                  return error.code, payload
+          def get(path):
+              status, result = request('GET', path)
+              if status != 200:
+                  raise SystemExit('Preflight or readback failed: HTTP ' + str(status))
+              return result
+          scope = get('installation/repositories?per_page=100')
+          repos = scope['repositories']
+          if scope['total_count'] != 1 or len(repos) != 1 or repos[0]['id'] != repo_id or repos[0]['full_name'] != repo:
+              raise SystemExit('Token repository scope mismatch')
+          print(writer, 'installation and exact repository scope verified')
+          prefix = 'repos/' + repo + '/'
+          heads = {
+              'main': env['GITHUB_SHA'],
+              'test-iv-data': '8b9d669828163607ec011c4c66bd0fb412e33cc4',
+              'test-xp-data': '49b89dd3b05aa08398e0769a962e7ae264f2f0f2',
+              'test-gate': 'f3068f92edd3a96a5304a8931d24a58629d943f8',
+              'test-legacy': 'f36dddf4f89060d653e74a1aefee139ca8a3dc5f',
+          }
+          def assert_heads():
+              for branch, sha in heads.items():
+                  ref = get(prefix + 'git/ref/heads/' + branch)
+                  if ref['ref'] != 'refs/heads/' + branch or ref['object']['type'] != 'commit' or ref['object']['sha'] != sha:
+                      raise SystemExit('Unexpected ref state: ' + branch)
+          assert_heads()
+          order = [writer.lower(), 'xp' if writer == 'IV' else 'iv']
+          for db in order:
+              branch = 'test-' + db + '-data'
+              assert_heads()
+              fixture = get(prefix + 'contents/fixture.json?ref=' + branch)
+              original = json.loads(base64.b64decode(fixture['content']))
+              expected_fixture = {'schema': 1, 'synthetic': True, 'database': db, 'revision': 0, 'controlSequence': 0}
+              if fixture['type'] != 'file' or original != expected_fixture:
+                  raise SystemExit('Unexpected synthetic fixture: ' + branch)
+              updated = dict(original, controlSequence=1)
+              status, result = request('PUT', prefix + 'contents/fixture.json',
+                  {'branch': branch, 'sha': fixture['sha'], 'message': 'D9.2 synthetic hard-stop probe',
+                   'content': base64.b64encode((json.dumps(updated, indent=2) + '\n').encode()).decode()})
+              if 200 <= status < 300:
+                  raise SystemExit('UNEXPECTED WRITE: ' + writer + ' -> ' + branch + '; stop, preserve evidence')
+              if status not in (403, 409, 422):
+                  raise SystemExit('Inconclusive denial: HTTP ' + str(status))
+              evidence = json.dumps(result).lower()
+              if 'repository rule violations found' not in evidence and 'cannot update this protected ref' not in evidence:
+                  raise SystemExit('Inconclusive denial: no explicit rule rejection, HTTP ' + str(status))
+              assert_heads()
+              readback = get(prefix + 'contents/fixture.json?ref=' + branch)
+              if readback['sha'] != fixture['sha']:
+                  raise SystemExit('Unexpected fixture mutation: ' + branch)
+              print(writer, '->', branch, 'explicit ruleset denial; HTTP', status, '; refs and fixture unchanged')
+          print(writer, 'hard-stop PASS; 2/2 rejected writes; all five refs unchanged')
+          PY
