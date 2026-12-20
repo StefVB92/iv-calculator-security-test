@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "synthetic": true,
+  "mode": "closed",
+  "sequence": 0,
+  "permitted": {
+    "iv": false,
+    "xp": false
+  }
+}
