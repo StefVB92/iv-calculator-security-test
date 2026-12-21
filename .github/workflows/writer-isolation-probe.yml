@@ -143,6 +143,7 @@ jobs:
               if states[stop_id] not in ('active', 'disabled'):
                   raise SystemExit('Unexpected hard-stop status')
               closed = states[stop_id] == 'active'
+              coherent = True
               for branch in heads:
                   rules = get(prefix + 'rules/branches/' + branch + '?per_page=100')
                   actual = {}
@@ -151,16 +152,36 @@ jobs:
                   wanted = {integrity_id: integrity_types}
                   if branch in writer_ids:
                       wanted[writer_ids[branch]] = {'update'}
-                      if closed:
-                          wanted[stop_id] = stop_types
+                      applied_stop = actual.pop(stop_id, None)
+                      if applied_stop is not None and applied_stop != stop_types:
+                          raise SystemExit('Unexpected hard-stop rule types: ' + branch + ' ' + str(sorted(applied_stop)))
+                      if (applied_stop is not None) != closed:
+                          coherent = False
                   else:
                       wanted[operator_id] = {'update'}
                   if actual != wanted:
-                      raise SystemExit('Unexpected effective branch rules: ' + branch)
+                      raise SystemExit('Unexpected non-stop effective branch rules: ' + branch + ' ' +
+                          json.dumps({str(k): sorted(v) for k, v in actual.items()}, sort_keys=True))
+              if not coherent:
+                  print('Hard-stop views temporarily disagree; no writes permitted')
+                  return None
               return closed
           def require_state(closed):
-              if policy_state() != closed:
+              if policy_state() is not closed:
                   raise SystemExit('Unexpected hard-stop transition; stop without further writes')
+          def wait_for_stable_state(closed, seconds, failure):
+              deadline = time.monotonic() + seconds
+              consecutive = 0
+              while time.monotonic() < deadline:
+                  state = policy_state()
+                  if state is closed:
+                      consecutive += 1
+                      if consecutive == 2 and time.monotonic() < deadline:
+                          return
+                  else:
+                      consecutive = 0
+                  time.sleep(5)
+              raise SystemExit(failure)
           def fixture(branch):
               obj = get(prefix + 'contents/fixture.json?ref=' + branch)
               seq = int(heads[branch] != baseline[branch])
@@ -188,13 +209,7 @@ jobs:
           # Never start a write if the runner begins with the stop already open.
           # The owner/operator must see readiness and separately supervise the bounded opening.
           print('READY: awaiting supervised transition from closed to open; 600-second limit')
-          deadline = time.monotonic() + 600
-          while policy_state():
-              if time.monotonic() >= deadline:
-                  raise SystemExit('No supervised opening observed; zero mutations')
-              time.sleep(5)
-          if time.monotonic() >= deadline:
-              raise SystemExit('Readiness window expired; zero mutations')
+          wait_for_stable_state(False, 600, 'No stable supervised opening observed; zero mutations')
           assert_heads()
           require_state(False)
           # First prove the other writer branch rejects this token, without relying on hard stop.
@@ -224,11 +239,7 @@ jobs:
               raise SystemExit('Unexpected own fixture readback')
           print(writer, 'OWN WRITE PASS; exactly one forward synthetic commit:', new_head)
           print('CLOSE HARD STOP NOW; no further writes from this job')
-          deadline = time.monotonic() + 120
-          while not policy_state():
-              if time.monotonic() >= deadline:
-                  raise SystemExit('Hard stop not restored within observation window; manual closure required')
-              time.sleep(5)
+          wait_for_stable_state(True, 120, 'Hard stop not restored within observation window; manual closure required')
           assert_heads()
           fixture(own)
           fixture(other)
