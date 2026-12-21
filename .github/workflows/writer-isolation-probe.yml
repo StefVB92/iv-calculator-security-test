@@ -1,0 +1,236 @@
+name: I19 D9.2 writer isolation probe
+on:
+  workflow_dispatch:
+    inputs:
+      writer:
+        description: Test App identity
+        type: choice
+        options:
+          - IV
+          - XP
+        default: IV
+      mode:
+        description: Closed read-only preflight or supervised synthetic write probe
+        type: choice
+        options:
+          - closed-preflight
+          - supervised-write
+        default: closed-preflight
+      expected_iv_head:
+        description: Exact independently verified IV head
+        type: string
+        required: true
+        default: 8b9d669828163607ec011c4c66bd0fb412e33cc4
+      expected_xp_head:
+        description: Exact independently verified XP head
+        type: string
+        required: true
+        default: 49b89dd3b05aa08398e0769a962e7ae264f2f0f2
+
+permissions: {}
+concurrency:
+  group: i19-d92-security-test
+  cancel-in-progress: false
+
+jobs:
+  writer-isolation:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92' && (inputs.writer == 'IV' || inputs.writer == 'XP') && (inputs.mode == 'closed-preflight' || inputs.mode == 'supervised-write')
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    environment: ${{ inputs.writer == 'IV' && 'iv-security-test' || 'xp-security-test' }}
+    steps:
+      - name: Mint a repository-only test token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ inputs.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ inputs.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Verify isolation and supervised synthetic writes
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          INSTALLATION: ${{ steps.app.outputs.installation-id }}
+          EXPECTED_INSTALLATION: ${{ inputs.writer == 'IV' && '195278313' || '195278663' }}
+          WRITER: ${{ inputs.writer }}
+          MODE: ${{ inputs.mode }}
+          EXPECTED_IV_HEAD: ${{ inputs.expected_iv_head }}
+          EXPECTED_XP_HEAD: ${{ inputs.expected_xp_head }}
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          env = os.environ
+          repo = 'StefVB92/iv-calculator-security-test'
+          repo_id = 1504429199
+          expected = {'IV': '195278313', 'XP': '195278663'}
+          writer = env['WRITER']
+          if env['GITHUB_REPOSITORY'] != repo or env['GITHUB_REF'] != 'refs/heads/main' or env['GITHUB_ACTOR'] != 'StefVB92':
+              raise SystemExit('Unexpected sandbox context')
+          if env['GITHUB_REPOSITORY_ID'] != str(repo_id):
+              raise SystemExit('Unexpected repository ID')
+          if expected.get(writer) != env['EXPECTED_INSTALLATION'] or env['INSTALLATION'] != expected.get(writer):
+              raise SystemExit('Unexpected installation')
+          token = env['APP_TOKEN']
+          if not token:
+              raise SystemExit('Missing token')
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def request(method, path, data=None):
+              req = urllib.request.Request('https://api.github.com/' + path,
+                  data=json.dumps(data).encode() if data is not None else None, method=method,
+                  headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with client.open(req, timeout=15) as result:
+                      return result.status, json.load(result)
+              except urllib.error.HTTPError as error:
+                  try:
+                      payload = json.load(error)
+                  except (ValueError, OSError):
+                      payload = {}
+                  return error.code, payload
+          def get(path):
+              status, result = request('GET', path)
+              if status != 200:
+                  raise SystemExit('Preflight or readback failed: HTTP ' + str(status))
+              return result
+          scope = get('installation/repositories?per_page=100')
+          repos = scope['repositories']
+          if scope['total_count'] != 1 or len(repos) != 1 or repos[0]['id'] != repo_id or repos[0]['full_name'] != repo:
+              raise SystemExit('Token repository scope mismatch')
+          print(writer, 'installation and exact repository scope verified')
+          prefix = 'repos/' + repo + '/'
+          import re, time
+          mode = env['MODE']
+          if mode not in ('closed-preflight', 'supervised-write'):
+              raise SystemExit('Unknown mode')
+          baseline = {
+              'test-iv-data': '8b9d669828163607ec011c4c66bd0fb412e33cc4',
+              'test-xp-data': '49b89dd3b05aa08398e0769a962e7ae264f2f0f2',
+          }
+          heads = {
+              'main': env['GITHUB_SHA'],
+              'test-iv-data': env['EXPECTED_IV_HEAD'],
+              'test-xp-data': env['EXPECTED_XP_HEAD'],
+              'test-gate': 'f3068f92edd3a96a5304a8931d24a58629d943f8',
+              'test-legacy': 'f36dddf4f89060d653e74a1aefee139ca8a3dc5f',
+          }
+          if not all(re.fullmatch(r'[0-9a-f]{40}', sha) for sha in heads.values()):
+              raise SystemExit('Invalid expected head')
+          own = 'test-' + writer.lower() + '-data'
+          other = 'test-xp-data' if writer == 'IV' else 'test-iv-data'
+          if mode == 'supervised-write' and heads[own] != baseline[own]:
+              raise SystemExit('Own fixture already advanced; no repeat writes')
+          stop_id, integrity_id, operator_id, tag_id = 30048855, 30057306, 30057367, 30057381
+          writer_ids = {'test-iv-data': 30142922, 'test-xp-data': 30142994}
+          integrity_types = {'creation', 'deletion', 'non_fast_forward'}
+          stop_types = integrity_types | {'update'}
+          def assert_heads():
+              for branch, sha in heads.items():
+                  ref = get(prefix + 'git/ref/heads/' + branch)
+                  if ref['ref'] != 'refs/heads/' + branch or ref['object']['type'] != 'commit' or ref['object']['sha'] != sha:
+                      raise SystemExit('Unexpected ref state: ' + branch)
+          def policy_state():
+              all_rules = get(prefix + 'rulesets?per_page=100')
+              states = {int(r['id']): r['enforcement'] for r in all_rules}
+              expected = {integrity_id, operator_id, tag_id, *writer_ids.values(), stop_id}
+              if set(states) != expected or any(states[i] != 'active' for i in expected - {stop_id}):
+                  raise SystemExit('Unexpected ruleset inventory or enforcement')
+              if states[stop_id] not in ('active', 'disabled'):
+                  raise SystemExit('Unexpected hard-stop status')
+              closed = states[stop_id] == 'active'
+              for branch in heads:
+                  rules = get(prefix + 'rules/branches/' + branch + '?per_page=100')
+                  actual = {}
+                  for rule in rules:
+                      actual.setdefault(int(rule['ruleset_id']), set()).add(rule['type'])
+                  wanted = {integrity_id: integrity_types}
+                  if branch in writer_ids:
+                      wanted[writer_ids[branch]] = {'update'}
+                      if closed:
+                          wanted[stop_id] = stop_types
+                  else:
+                      wanted[operator_id] = {'update'}
+                  if actual != wanted:
+                      raise SystemExit('Unexpected effective branch rules: ' + branch)
+              return closed
+          def require_state(closed):
+              if policy_state() != closed:
+                  raise SystemExit('Unexpected hard-stop transition; stop without further writes')
+          def fixture(branch):
+              obj = get(prefix + 'contents/fixture.json?ref=' + branch)
+              seq = int(heads[branch] != baseline[branch])
+              expected_fixture = {'schema': 1, 'synthetic': True, 'database': branch.split('-')[1], 'revision': 0, 'controlSequence': seq}
+              if obj['type'] != 'file' or json.loads(base64.b64decode(obj['content'])) != expected_fixture:
+                  raise SystemExit('Unexpected synthetic fixture: ' + branch)
+              if seq:
+                  commit = get(prefix + 'git/commits/' + heads[branch])
+                  if [p['sha'] for p in commit['parents']] != [baseline[branch]] or commit['message'] != 'D9.2 synthetic writer isolation probe':
+                      raise SystemExit('Unexpected advanced fixture history')
+              return obj, expected_fixture
+          def write(branch, obj, original):
+              updated = dict(original, controlSequence=original['controlSequence'] + 1)
+              return request('PUT', prefix + 'contents/fixture.json',
+                  {'branch': branch, 'sha': obj['sha'], 'message': 'D9.2 synthetic writer isolation probe',
+                   'content': base64.b64encode((json.dumps(updated, indent=2) + '\n').encode()).decode()})
+          assert_heads()
+          fixture(own)
+          fixture(other)
+          require_state(True)
+          print(writer, 'CLOSED PREFLIGHT PASS: exact scope, five refs, fixtures and active branch rules')
+          if mode == 'closed-preflight':
+              print('READ-ONLY PASS; zero mutations')
+              raise SystemExit(0)
+          # Never start a write if the runner begins with the stop already open.
+          # The owner/operator must see readiness and separately supervise the bounded opening.
+          print('READY: awaiting supervised transition from closed to open; 600-second limit')
+          deadline = time.monotonic() + 600
+          while policy_state():
+              if time.monotonic() >= deadline:
+                  raise SystemExit('No supervised opening observed; zero mutations')
+              time.sleep(5)
+          if time.monotonic() >= deadline:
+              raise SystemExit('Readiness window expired; zero mutations')
+          assert_heads()
+          require_state(False)
+          # First prove the other writer branch rejects this token, without relying on hard stop.
+          obj, original = fixture(other)
+          status, result = write(other, obj, original)
+          if 200 <= status < 300:
+              raise SystemExit('UNEXPECTED CROSS WRITE; close hard stop immediately; preserve evidence')
+          evidence = json.dumps(result).lower()
+          if status not in (403, 409, 422) or ('repository rule violations found' not in evidence and 'cannot update this protected ref' not in evidence):
+              raise SystemExit('Inconclusive cross denial: HTTP ' + str(status))
+          assert_heads()
+          if fixture(other)[0]['sha'] != obj['sha']:
+              raise SystemExit('Unexpected cross fixture mutation')
+          require_state(False)
+          print(writer, 'CROSS DENIED by rule; HTTP', status, '; refs and fixture unchanged')
+          obj, original = fixture(own)
+          status, result = write(own, obj, original)
+          if status != 200:
+              raise SystemExit('Own write not proven: HTTP ' + str(status))
+          new_head = result['commit']['sha']
+          if not re.fullmatch(r'[0-9a-f]{40}', new_head) or new_head == heads[own]:
+              raise SystemExit('Unexpected resulting commit; close hard stop')
+          heads[own] = new_head
+          assert_heads()
+          changed, updated = fixture(own)
+          if updated['controlSequence'] != 1 or changed['sha'] != result['content']['sha']:
+              raise SystemExit('Unexpected own fixture readback')
+          print(writer, 'OWN WRITE PASS; exactly one forward synthetic commit:', new_head)
+          print('CLOSE HARD STOP NOW; no further writes from this job')
+          deadline = time.monotonic() + 120
+          while not policy_state():
+              if time.monotonic() >= deadline:
+                  raise SystemExit('Hard stop not restored within observation window; manual closure required')
+              time.sleep(5)
+          assert_heads()
+          fixture(own)
+          fixture(other)
+          print(writer, 'PASS: cross denied, own write verified, stop restored, all refs verified')
+          PY
