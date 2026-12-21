@@ -1,0 +1,339 @@
+name: I19 D9.2 operator maintenance and readmission probe
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: i19-d92-security-test
+  cancel-in-progress: false
+jobs:
+  maintenance-resume:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    timeout-minutes: 32
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        writer: [IV, XP]
+    environment: ${{ matrix.writer == 'IV' && 'iv-security-test' || 'xp-security-test' }}
+    steps:
+      - name: Mint original repository-only test token
+        id: old
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Prepare stale lease and revoke original token
+        env:
+          APP_TOKEN: ${{ steps.old.outputs.token }}
+          INSTALLATION: ${{ steps.old.outputs.installation-id }}
+          WRITER: ${{ matrix.writer }}
+          PHASE: prepare
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/i19-resume.py" <<'PY'
+          import base64, json, os, re, time, urllib.request, urllib.error
+          repo = 'StefVB92/iv-calculator-security-test'
+          repo_id = 1504429199
+          prefix = 'repos/' + repo + '/'
+          expected_install = {'IV': '195278313', 'XP': '195278663'}
+          expected_rules = {30048855, 30057306, 30057367, 30057381, 30142922, 30142994}
+          integrity = {'creation', 'deletion', 'non_fast_forward'}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def request(method, path, data=None, token=None):
+              req = urllib.request.Request('https://api.github.com/' + path,
+                  data=json.dumps(data).encode() if data is not None else None, method=method,
+                  headers={'Authorization': 'Bearer ' + (token if token is not None else os.environ['APP_TOKEN']), 'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with client.open(req, timeout=15) as result:
+                      body = result.read()
+                      return result.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  try:
+                      payload = json.load(error)
+                  except (ValueError, OSError):
+                      payload = {}
+                  return error.code, payload
+          def get(path):
+              status, result = request('GET', path)
+              if status != 200:
+                  raise SystemExit('Readback failed: HTTP ' + str(status))
+              return result
+          def check_context(env):
+              writer = env['WRITER']
+              if (env['GITHUB_REPOSITORY'] != repo or env['GITHUB_REPOSITORY_ID'] != str(repo_id)
+                  or env['GITHUB_REF'] != 'refs/heads/main' or env['GITHUB_ACTOR'] != 'StefVB92'
+                  or writer not in expected_install or env['INSTALLATION'] != expected_install[writer]
+                  or not env['APP_TOKEN'] or not re.fullmatch(r'[0-9a-f]{40}', env['GITHUB_SHA'])):
+                  raise SystemExit('Unexpected sandbox context')
+              scope = get('installation/repositories?per_page=100')
+              repos = scope['repositories']
+              if scope['total_count'] != 1 or len(repos) != 1 or repos[0]['id'] != repo_id or repos[0]['full_name'] != repo:
+                  raise SystemExit('Unexpected installation scope')
+              return writer
+          BASE={'test-iv-data':'9158f1b210ebbbf4b6bdeafda13cbde0bc811d9b','test-xp-data':'c7d129ead7e82fcc536d82f5bfcef656fe8330b6'}
+          FENCE={'test-iv-data':'ed66aec30ae76a6cff1dbdf698da28fc08947db7','test-xp-data':'bf27c5d40d15584a0a20f860501cdc3ebc7e184c'}
+          TREES={'test-iv-data':'f91348c71936d6f161f2f566ad4cfd464dcd8447','test-xp-data':'3b2484f52670568cde6dbf200d42304c5746da5c'}
+          STOP=30048855
+          WRITER_IDS={'test-iv-data':30142922,'test-xp-data':30142994}
+          STATE=os.path.join(os.environ.get('RUNNER_TEMP','/tmp'),'i19-resume-state.json')
+          def valid_sha(v):
+              return isinstance(v,str) and re.fullmatch(r'[0-9a-f]{40}',v) is not None
+          def fixture_value(branch,seq):
+              return {'schema':1,'synthetic':True,'database':branch.split('-')[1],'revision':0,'controlSequence':seq}
+          def read_fixture(branch,seq,ref=None):
+              item=get(prefix+'contents/fixture.json?ref='+(ref or branch))
+              if item['type']!='file' or json.loads(base64.b64decode(item['content']))!=fixture_value(branch,seq):
+                  raise SystemExit('Unexpected fixture '+branch)
+              return item
+          def commit(sha):
+              if not valid_sha(sha):
+                  raise SystemExit('Invalid SHA')
+              return get(prefix+'git/commits/'+sha)
+          def verify_child(sha,parent,tree,msg):
+              c=commit(sha)
+              if [p['sha'] for p in c['parents']]!=[parent] or c['tree']['sha']!=tree or c['message']!=msg:
+                  raise SystemExit('Unexpected direct child '+sha)
+              return c
+          def make(kind,payload):
+              status,result=request('POST',prefix+'git/'+kind,payload)
+              if status!=201 or not valid_sha(result.get('sha')):
+                  raise SystemExit('Cannot prepare object '+kind+' HTTP '+str(status))
+              return result['sha']
+          def fixture_tree(parent,branch,seq):
+              payload=(json.dumps(fixture_value(branch,seq),indent=2)+'\n').encode()
+              blob=make('blobs',{'content':base64.b64encode(payload).decode(),'encoding':'base64'})
+              return make('trees',{'base_tree':commit(parent)['tree']['sha'],'tree':[{'path':'fixture.json','mode':'100644','type':'blob','sha':blob}]})
+          def make_child(parent,tree,msg):
+              sha=make('commits',{'message':msg,'tree':tree,'parents':[parent]})
+              verify_child(sha,parent,tree,msg)
+              return sha
+          def update(branch,sha,token=None):
+              if branch not in BASE or not valid_sha(sha):
+                  raise SystemExit('Unexpected ref update target')
+              return request('PATCH',prefix+'git/refs/heads/'+branch,{'sha':sha,'force':False},token=token)
+          def rule_denial(status,result):
+              evidence=json.dumps(result).lower()
+              return status in (403,409,422) and any(x in evidence for x in ('repository rule violations found','cannot update this protected ref','gh013'))
+          def policy_state():
+              rows=get(prefix+'rulesets?per_page=100')
+              states={int(r['id']):r['enforcement'] for r in rows}
+              if set(states)!=expected_rules or len(rows)!=len(expected_rules) or any(states[i]!='active' for i in expected_rules-{STOP}) or states[STOP] not in ('active','disabled'):
+                  raise SystemExit('Unexpected rules inventory or enforcement')
+              closed=states[STOP]=='active'
+              coherent=True
+              for branch in (*BASE,'main','test-gate','test-legacy'):
+                  actual={}
+                  for rule in get(prefix+'rules/branches/'+branch+'?per_page=100'):
+                      actual.setdefault(int(rule['ruleset_id']),set()).add(rule['type'])
+                  wanted={30057306:integrity}
+                  if branch in BASE:
+                      wanted[WRITER_IDS[branch]]={'update'}
+                      applied=actual.pop(STOP,None)
+                      if applied is not None and applied!=integrity|{'update'}:
+                          raise SystemExit('Unexpected stop rule types')
+                      if (applied is not None)!=closed:
+                          coherent=False
+                  else:
+                      wanted[30057367]={'update'}
+                  if actual!=wanted:
+                      raise SystemExit('Unexpected non-stop rules '+branch)
+              return closed if coherent else None
+          def require(closed):
+              if policy_state() is not closed:
+                  raise SystemExit('Unexpected transition; stop without further writes')
+          def wait_for(closed,seconds,condition=lambda:True):
+              deadline=time.monotonic()+seconds
+              consecutive=0
+              while time.monotonic()<deadline:
+                  state=policy_state()
+                  if state is closed and condition():
+                      consecutive+=1
+                      if consecutive==2 and time.monotonic()<deadline:
+                          return
+                  else:
+                      consecutive=0
+                  time.sleep(5)
+              raise SystemExit('Transition expired; keep or restore hard stop; no further writes')
+          def inventory():
+              rows=get(prefix+'git/matching-refs/heads/')
+              mapping={r['ref'].removeprefix('refs/heads/'):r['object']['sha'] for r in rows if r['object']['type']=='commit'}
+              fixed={'main':os.environ['GITHUB_SHA'],'test-gate':'f3068f92edd3a96a5304a8931d24a58629d943f8','test-legacy':'f36dddf4f89060d653e74a1aefee139ca8a3dc5f'}
+              if set(mapping)!=set(fixed)|set(BASE) or len(rows)!=5 or any(mapping[k]!=v for k,v in fixed.items()):
+                  raise SystemExit('Unexpected fixed ref inventory')
+              if get(prefix+'git/matching-refs/tags/')!=[] or get(prefix+'releases?per_page=100')!=[]:
+                  raise SystemExit('Unexpected tags/releases')
+              return {k:mapping[k] for k in BASE}
+          def exact(data):
+              if inventory()!=data:
+                  raise SystemExit('Unexpected data heads; preserve evidence')
+          def verify_fences():
+              for branch in BASE:
+                  verify_child(FENCE[branch],BASE[branch],TREES[branch],'D9.2 synthetic operator fence '+branch.split('-')[1].upper())
+                  read_fixture(branch,3,FENCE[branch])
+          def allowed_resume_heads(own,own_head):
+              heads=inventory()
+              if heads[own]!=own_head:
+                  raise SystemExit('Unexpected own head')
+              other=next(k for k in BASE if k!=own)
+              if heads[other]!=FENCE[other]:
+                  c=commit(heads[other])
+                  if [p['sha'] for p in c['parents']]!=[FENCE[other]] or c['message']!='D9.2 synthetic readmission '+other.split('-')[1].upper():
+                      raise SystemExit('Unexpected other head')
+                  read_fixture(other,4,heads[other])
+                  # Exact tree change only to synthetic fixture, no alternative path.
+                  old=get(prefix+'git/trees/'+TREES[other])['tree']
+                  new=get(prefix+'git/trees/'+c['tree']['sha'])['tree']
+                  if [x for x in old if x['path']!='fixture.json']!=[x for x in new if x['path']!='fixture.json']:
+                      raise SystemExit('Unexpected other tree')
+              return heads
+          def revoke():
+              status,_=request('DELETE','installation/token')
+              if status!=204:
+                  raise SystemExit('Revocation not proven HTTP '+str(status))
+              status,_=request('GET','installation/repositories?per_page=100')
+              if status!=401:
+                  raise SystemExit('Revoked read not denied HTTP '+str(status))
+          def check_old(old,branch,sha):
+              if not old or old==os.environ['APP_TOKEN']:
+                  raise SystemExit('Unexpected old token identity')
+              status,_=request('GET','installation/repositories?per_page=100',token=old)
+              if status!=401:
+                  raise SystemExit('Old read not denied HTTP '+str(status))
+              status,_=update(branch,sha,token=old)
+              if status!=401:
+                  raise SystemExit('Old write not denied HTTP '+str(status)+'; preserve evidence')
+          def main(env):
+              writer=check_context(env)
+              own='test-'+writer.lower()+'-data'
+              phase=env['PHASE']
+              verify_fences()
+              if phase=='prepare':
+                  require(True)
+                  exact(BASE)
+                  for branch in BASE:
+                      read_fixture(branch,2)
+                  stale=make_child(BASE[own],TREES[own],'D9.2 synthetic prepared stale '+writer)
+                  if stale==FENCE[own]:
+                      raise SystemExit('Stale child equals fence')
+                  exact(BASE)
+                  require(True)
+                  with open(STATE,'w') as f:
+                      json.dump({'stale':stale},f)
+                  revoke()
+                  print(writer,'PREPARED STALE',stale,'original token revoked HTTP 204/401')
+                  return
+              with open(STATE) as f:
+                  stale=json.load(f)['stale']
+              verify_child(stale,BASE[own],TREES[own],'D9.2 synthetic prepared stale '+writer)
+              if phase=='maintenance':
+                  exact(BASE)
+                  require(True)
+                  print(writer,'MAINTENANCE READY; awaiting stable supervised operator-only opening')
+                  wait_for(False,600)
+                  exact(BASE)
+                  require(False)
+                  check_old(env['OLD_APP_TOKEN'],own,stale)
+                  exact(BASE)
+                  require(False)
+                  status,result=update(own,stale)
+                  if not rule_denial(status,result):
+                      raise SystemExit('Maintenance denial not proven HTTP '+str(status)+'; CLOSE STOP NOW')
+                  exact(BASE)
+                  print(writer,'MAINTENANCE WRITER EXCLUDED HTTP',status,'old token HTTP 401; OPERATOR FENCE READY')
+                  wait_for(True,600,lambda:inventory()==FENCE)
+                  exact(FENCE)
+                  require(True)
+                  for branch in BASE:
+                      read_fixture(branch,3)
+                  revoke()
+                  print(writer,'FENCE VERIFIED; maintenance token revoked HTTP 204/401')
+                  return
+              if phase!='resume':
+                  raise SystemExit('Unknown phase')
+              exact(FENCE)
+              require(True)
+              if env['OLD_APP_TOKEN']==env['MAINT_APP_TOKEN']:
+                  raise SystemExit('Unexpected identical old tokens')
+              fresh_tree=fixture_tree(FENCE[own],own,4)
+              fresh=make_child(FENCE[own],fresh_tree,'D9.2 synthetic readmission '+writer)
+              exact(FENCE)
+              require(True)
+              print(writer,'READMISSION READY; distinct renewed token, exact fence and stale lease verified')
+              wait_for(False,600)
+              allowed_resume_heads(own,FENCE[own])
+              require(False)
+              check_old(env['OLD_APP_TOKEN'],own,stale)
+              check_old(env['MAINT_APP_TOKEN'],own,stale)
+              allowed_resume_heads(own,FENCE[own])
+              require(False)
+              status,result=update(own,stale)
+              if status not in (403,409,422):
+                  raise SystemExit('Stale request not denied HTTP '+str(status)+'; CLOSE STOP NOW')
+              allowed_resume_heads(own,FENCE[own])
+              evidence=json.dumps(result).lower()
+              specific=any(x in evidence for x in ('not a fast forward','non-fast-forward','not a fast-forward'))
+              print(writer,'STALE NON-FORCE REQUEST REFUSED HTTP',status,'explicit non-fast-forward' if specific else 'generic refusal','old tokens HTTP 401')
+              require(False)
+              status,result=update(own,fresh)
+              if status!=200:
+                  raise SystemExit('Fresh direct successor not accepted HTTP '+str(status)+'; CLOSE STOP NOW')
+              allowed_resume_heads(own,fresh)
+              read_fixture(own,4)
+              print(writer,'FRESH SUCCESSOR PASS',fresh,'CLOSE HARD STOP AFTER BOTH WRITERS PASS')
+              wait_for(True,150)
+              allowed_resume_heads(own,fresh)
+              read_fixture(own,4)
+              require(True)
+              revoke()
+              print(writer,'READMISSION PASS; stop restored and renewed token revoked')
+          if __name__=='__main__':
+              main(os.environ)
+          PY
+          python3 "$RUNNER_TEMP/i19-resume.py"
+      - name: Mint maintenance repository-only test token
+        id: maint
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Test operator-only maintenance and verify fences
+        env:
+          APP_TOKEN: ${{ steps.maint.outputs.token }}
+          INSTALLATION: ${{ steps.maint.outputs.installation-id }}
+          WRITER: ${{ matrix.writer }}
+          PHASE: maintenance
+          OLD_APP_TOKEN: ${{ steps.old.outputs.token }}
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/i19-resume.py"
+      - name: Mint renewed readmission repository-only test token
+        id: renewed
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Verify renewed admission, stale lease and restoration
+        env:
+          APP_TOKEN: ${{ steps.renewed.outputs.token }}
+          INSTALLATION: ${{ steps.renewed.outputs.installation-id }}
+          WRITER: ${{ matrix.writer }}
+          PHASE: resume
+          OLD_APP_TOKEN: ${{ steps.old.outputs.token }}
+          MAINT_APP_TOKEN: ${{ steps.maint.outputs.token }}
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/i19-resume.py"
