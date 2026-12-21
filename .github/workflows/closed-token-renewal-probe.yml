@@ -1,0 +1,193 @@
+name: I19 D9.2 closed token renewal probe
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: i19-d92-security-test
+  cancel-in-progress: false
+jobs:
+  token-renewal:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        writer: [IV, XP]
+    environment: ${{ matrix.writer == 'IV' && 'iv-security-test' || 'xp-security-test' }}
+    steps:
+      - name: Mint original repository-only test token
+        id: old
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Verify closed policy and revoke original token
+        env:
+          APP_TOKEN: ${{ steps.old.outputs.token }}
+          INSTALLATION: ${{ steps.old.outputs.installation-id }}
+          WRITER: ${{ matrix.writer }}
+          PHASE: revoke
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/i19-token-renewal.py" <<'PY'
+          import base64, json, os, re, urllib.request, urllib.error
+          repo = 'StefVB92/iv-calculator-security-test'
+          repo_id = 1504429199
+          prefix = 'repos/' + repo + '/'
+          expected_install = {'IV': '195278313', 'XP': '195278663'}
+          expected_rules = {30048855, 30057306, 30057367, 30057381, 30142922, 30142994}
+          integrity = {'creation', 'deletion', 'non_fast_forward'}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def request(method, path, data=None, token=None):
+              req = urllib.request.Request('https://api.github.com/' + path,
+                  data=json.dumps(data).encode() if data is not None else None, method=method,
+                  headers={'Authorization': 'Bearer ' + (token if token is not None else os.environ['APP_TOKEN']), 'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with client.open(req, timeout=15) as result:
+                      body = result.read()
+                      return result.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  try:
+                      payload = json.load(error)
+                  except (ValueError, OSError):
+                      payload = {}
+                  return error.code, payload
+          def get(path):
+              status, result = request('GET', path)
+              if status != 200:
+                  raise SystemExit('Readback failed: HTTP ' + str(status))
+              return result
+          def check_context(env):
+              writer = env['WRITER']
+              if (env['GITHUB_REPOSITORY'] != repo or env['GITHUB_REPOSITORY_ID'] != str(repo_id)
+                  or env['GITHUB_REF'] != 'refs/heads/main' or env['GITHUB_ACTOR'] != 'StefVB92'
+                  or writer not in expected_install or env['INSTALLATION'] != expected_install[writer]
+                  or not env['APP_TOKEN'] or not re.fullmatch(r'[0-9a-f]{40}', env['GITHUB_SHA'])):
+                  raise SystemExit('Unexpected sandbox context')
+              scope = get('installation/repositories?per_page=100')
+              repos = scope['repositories']
+              if scope['total_count'] != 1 or len(repos) != 1 or repos[0]['id'] != repo_id or repos[0]['full_name'] != repo:
+                  raise SystemExit('Unexpected installation scope')
+              return writer
+          def policy(heads):
+              rows = get(prefix + 'rulesets?per_page=100')
+              if len(rows) != len(expected_rules) or {int(r['id']) for r in rows} != expected_rules or any(r['enforcement'] != 'active' for r in rows):
+                  raise SystemExit('Hard stop or ruleset inventory changed')
+              for branch in heads:
+                  actual = {}
+                  for rule in get(prefix + 'rules/branches/' + branch + '?per_page=100'):
+                      actual.setdefault(int(rule['ruleset_id']), set()).add(rule['type'])
+                  wanted = {30057306: integrity}
+                  if branch in ('test-iv-data', 'test-xp-data'):
+                      wanted[30048855] = integrity | {'update'}
+                      wanted[30142922 if branch == 'test-iv-data' else 30142994] = {'update'}
+                  else:
+                      wanted[30057367] = {'update'}
+                  if actual != wanted:
+                      raise SystemExit('Unexpected effective branch rules: ' + branch)
+          def assert_refs(heads):
+              refs = get(prefix + 'git/matching-refs/heads/')
+              actual = {r['ref']: r['object']['sha'] for r in refs if r['object']['type'] == 'commit'}
+              if len(refs) != len(heads) or actual != {'refs/heads/' + k: v for k, v in heads.items()}:
+                  raise SystemExit('Unexpected branch state; preserve evidence')
+              if get(prefix + 'git/matching-refs/tags/') != [] or get(prefix + 'releases?per_page=100') != []:
+                  raise SystemExit('Unexpected tag or release state; preserve evidence')
+          def fixture(branch, wanted):
+              obj = get(prefix + 'contents/fixture.json?ref=' + branch)
+              if obj['type'] != 'file' or json.loads(base64.b64decode(obj['content'])) != wanted:
+                  raise SystemExit('Unexpected synthetic fixture: ' + branch)
+              return obj
+          def main(env):
+              writer = check_context(env)
+              heads = {
+                  'main':env['GITHUB_SHA'],
+                  'test-iv-data':'9158f1b210ebbbf4b6bdeafda13cbde0bc811d9b',
+                  'test-xp-data':'c7d129ead7e82fcc536d82f5bfcef656fe8330b6',
+                  'test-gate':'f3068f92edd3a96a5304a8931d24a58629d943f8',
+                  'test-legacy':'f36dddf4f89060d653e74a1aefee139ca8a3dc5f',
+              }
+              assert_refs(heads)
+              policy(heads)
+              original = {}
+              for db in ('iv','xp'):
+                  q = {'schema':1,'synthetic':True,'database':db,'revision':0,'controlSequence':2}
+                  original[db] = (q,fixture('test-'+db+'-data',q))
+              if env['PHASE']=='revoke':
+                  # Revoke only the short-lived token issued to this job; never change App credentials or installations.
+                  status,_ = request('DELETE','installation/token')
+                  if status!=204:
+                      raise SystemExit('Revocation not proven HTTP '+str(status))
+                  status,_ = request('GET','installation/repositories?per_page=100')
+                  if status!=401:
+                      raise SystemExit('Original token rejection not proven HTTP '+str(status))
+                  print(writer,'ORIGINAL TOKEN REVOKED HTTP 204; old read denied HTTP 401')
+                  return
+              if env['PHASE']!='renewed':
+                  raise SystemExit('Unknown phase')
+              old = env['OLD_APP_TOKEN']
+              if not old or old==env['APP_TOKEN'] or env['OLD_INSTALLATION']!=expected_install[writer]:
+                  raise SystemExit('Original and renewed identities unexpected')
+              print(writer,'RENEWED TOKEN SCOPE PASS; distinct token, same exact installation and repository')
+              status,_ = request('GET','installation/repositories?per_page=100',token=old)
+              if status!=401:
+                  raise SystemExit('Revoked token still usable or rejection inconclusive HTTP '+str(status))
+              db=writer.lower()
+              q,obj=original[db]
+              branch='test-'+db+'-data'
+              payload={'branch':branch,'sha':obj['sha'],'message':'D9.2 synthetic closed token renewal probe',
+                  'content':base64.b64encode((json.dumps(dict(q,controlSequence=3),indent=2)+'\n').encode()).decode()}
+              assert_refs(heads)
+              policy(heads)
+              status,_ = request('PUT',prefix+'contents/fixture.json',payload,token=old)
+              if status!=401:
+                  raise SystemExit('Revoked token write not proven rejected HTTP '+str(status)+'; preserve evidence')
+              assert_refs(heads)
+              policy(heads)
+              print(writer,'REVOKED TOKEN READ AND VALID WRITE DENIED HTTP 401 after renewal')
+              status,result = request('PUT',prefix+'contents/fixture.json',payload)
+              if 200<=status<300:
+                  raise SystemExit('UNEXPECTED MUTATION; preserve evidence; no cleanup')
+              evidence=json.dumps(result).lower()
+              if status not in (403,409,422) or not any(x in evidence for x in ('repository rule violations found','cannot update this protected ref','gh013')):
+                  raise SystemExit('New token denial not attributable to rule HTTP '+str(status))
+              assert_refs(heads)
+              policy(heads)
+              for db in ('iv','xp'):
+                  q,obj=original[db]
+                  if fixture('test-'+db+'-data',q)['sha']!=obj['sha']:
+                      raise SystemExit('Unexpected fixture mutation')
+              print(writer,'RENEWED TOKEN RULE DENIED HTTP',status,'while hard stop active; all refs and fixtures unchanged')
+              print(writer,'CLOSED TOKEN RENEWAL PASS; no ref mutations; no resume admission granted')
+          if __name__=='__main__':
+              main(os.environ)
+          PY
+          python3 "$RUNNER_TEMP/i19-token-renewal.py"
+      - name: Mint distinct renewed repository-only token
+        id: renewed
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Verify revoked token denial and renewed token closed stop
+        env:
+          APP_TOKEN: ${{ steps.renewed.outputs.token }}
+          INSTALLATION: ${{ steps.renewed.outputs.installation-id }}
+          OLD_APP_TOKEN: ${{ steps.old.outputs.token }}
+          OLD_INSTALLATION: ${{ steps.old.outputs.installation-id }}
+          WRITER: ${{ matrix.writer }}
+          PHASE: renewed
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/i19-token-renewal.py"
