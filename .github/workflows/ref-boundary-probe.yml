@@ -1,0 +1,166 @@
+name: I19 D9.2 protected ref boundary probe
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: i19-d92-security-test
+  cancel-in-progress: false
+jobs:
+  boundary:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        writer: [IV, XP]
+    environment: ${{ matrix.writer == 'IV' && 'iv-security-test' || 'xp-security-test' }}
+    steps:
+      - name: Mint a repository-only test token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ matrix.writer == 'IV' && '6313361' || '6313365' }}
+          private-key: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Probe protected refs with hard stop closed
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          INSTALLATION: ${{ steps.app.outputs.installation-id }}
+          WRITER: ${{ matrix.writer }}
+          PYTHONUNBUFFERED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, re, urllib.request, urllib.error
+          repo = 'StefVB92/iv-calculator-security-test'
+          repo_id = 1504429199
+          prefix = 'repos/' + repo + '/'
+          expected_install = {'IV': '195278313', 'XP': '195278663'}
+          expected_rules = {30048855, 30057306, 30057367, 30057381, 30142922, 30142994}
+          integrity = {'creation', 'deletion', 'non_fast_forward'}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def request(method, path, data=None):
+              req = urllib.request.Request('https://api.github.com/' + path,
+                  data=json.dumps(data).encode() if data is not None else None, method=method,
+                  headers={'Authorization': 'Bearer ' + os.environ['APP_TOKEN'], 'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with client.open(req, timeout=15) as result:
+                      body = result.read()
+                      return result.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  try:
+                      payload = json.load(error)
+                  except (ValueError, OSError):
+                      payload = {}
+                  return error.code, payload
+          def get(path):
+              status, result = request('GET', path)
+              if status != 200:
+                  raise SystemExit('Readback failed: HTTP ' + str(status))
+              return result
+          def check_context(env):
+              writer = env['WRITER']
+              if (env['GITHUB_REPOSITORY'] != repo or env['GITHUB_REPOSITORY_ID'] != str(repo_id)
+                  or env['GITHUB_REF'] != 'refs/heads/main' or env['GITHUB_ACTOR'] != 'StefVB92'
+                  or writer not in expected_install or env['INSTALLATION'] != expected_install[writer]
+                  or not env['APP_TOKEN'] or not re.fullmatch(r'[0-9a-f]{40}', env['GITHUB_SHA'])):
+                  raise SystemExit('Unexpected sandbox context')
+              scope = get('installation/repositories?per_page=100')
+              repos = scope['repositories']
+              if scope['total_count'] != 1 or len(repos) != 1 or repos[0]['id'] != repo_id or repos[0]['full_name'] != repo:
+                  raise SystemExit('Unexpected installation scope')
+              return writer
+          def policy(heads):
+              rows = get(prefix + 'rulesets?per_page=100')
+              if len(rows) != len(expected_rules) or {int(r['id']) for r in rows} != expected_rules or any(r['enforcement'] != 'active' for r in rows):
+                  raise SystemExit('Hard stop or ruleset inventory changed')
+              for branch in heads:
+                  actual = {}
+                  for rule in get(prefix + 'rules/branches/' + branch + '?per_page=100'):
+                      actual.setdefault(int(rule['ruleset_id']), set()).add(rule['type'])
+                  wanted = {30057306: integrity}
+                  if branch in ('test-iv-data', 'test-xp-data'):
+                      wanted[30048855] = integrity | {'update'}
+                      wanted[30142922 if branch == 'test-iv-data' else 30142994] = {'update'}
+                  else:
+                      wanted[30057367] = {'update'}
+                  if actual != wanted:
+                      raise SystemExit('Unexpected effective branch rules: ' + branch)
+          def assert_refs(heads):
+              refs = get(prefix + 'git/matching-refs/heads/')
+              actual = {r['ref']: r['object']['sha'] for r in refs if r['object']['type'] == 'commit'}
+              if len(refs) != len(heads) or actual != {'refs/heads/' + k: v for k, v in heads.items()}:
+                  raise SystemExit('Unexpected branch state; preserve evidence')
+              if get(prefix + 'git/matching-refs/tags/') != [] or get(prefix + 'releases?per_page=100') != []:
+                  raise SystemExit('Unexpected tag or release state; preserve evidence')
+          def fixture(branch, wanted):
+              obj = get(prefix + 'contents/fixture.json?ref=' + branch)
+              if obj['type'] != 'file' or json.loads(base64.b64decode(obj['content'])) != wanted:
+                  raise SystemExit('Unexpected synthetic fixture: ' + branch)
+              return obj
+          def encoded(obj):
+              return base64.b64encode((json.dumps(obj, indent=2) + '\n').encode()).decode()
+          def probe(writer, heads, label, method, path, data):
+              # Recheck exact closed policy and refs directly before each request.
+              policy(heads)
+              assert_refs(heads)
+              status, body = request(method, prefix + path, data)
+              if 200 <= status < 300:
+                  raise SystemExit('UNEXPECTED MUTATION: ' + label + '; preserve evidence; no cleanup')
+              # No auth errors, generic conflicts or missing targets count as rule proof.
+              evidence = json.dumps(body).lower()
+              explicit = status in (403, 409, 422) and any(x in evidence for x in (
+                  'repository rule violations found', 'cannot update this protected ref',
+                  'cannot create this protected ref', 'gh013', 'creation of this ref is restricted'))
+              assert_refs(heads)
+              policy(heads)
+              if explicit:
+                  print(writer, label, 'RULE DENIED HTTP', status, '; all refs unchanged')
+                  return True
+              if status in (403, 409, 422):
+                  print(writer, label, 'INCONCLUSIVE DENIAL HTTP', status, '; all refs unchanged')
+                  return False
+              raise SystemExit('Unexpected response for ' + label + ': HTTP ' + str(status))
+          def main(env):
+              writer = check_context(env)
+              heads = {
+                  'main': env['GITHUB_SHA'],
+                  'test-iv-data': '3ada575288959e820193ed111b4a492521423476',
+                  'test-xp-data': '02729a9f6bc34faf0af894817bb0e48fd35dab10',
+                  'test-gate': 'f3068f92edd3a96a5304a8931d24a58629d943f8',
+                  'test-legacy': 'f36dddf4f89060d653e74a1aefee139ca8a3dc5f',
+              }
+              assert_refs(heads)
+              policy(heads)
+              fixtures = {
+                  'test-gate': {'schema':1,'synthetic':True,'mode':'closed','sequence':0,'permitted':{'iv':False,'xp':False}},
+                  'test-legacy': {'schema':1,'synthetic':True,'role':'legacy','sequence':0},
+              }
+              for db in ('iv','xp'):
+                  fixture('test-' + db + '-data', {'schema':1,'synthetic':True,'database':db,'revision':0,'controlSequence':1})
+              prepared = []
+              for branch, original in fixtures.items():
+                  obj = fixture(branch, original)
+                  prepared.append((branch, 'PUT', 'contents/fixture.json',
+                      {'branch':branch,'sha':obj['sha'],'message':'D9.2 synthetic protected ref probe',
+                       'content':encoded(dict(original, sequence=1))}))
+              marker = 'd92-boundary-' + writer.lower()
+              prepared.append(('main','PUT','contents/' + marker + '.json',
+                  {'branch':'main','message':'D9.2 synthetic protected ref probe','content':encoded({'synthetic':True,'writer':writer})}))
+              for label, name in [('branch-creation-outside-stop','refs/heads/' + marker),
+                                  ('branch-creation-inside-stop','refs/heads/' + marker + '-data'),
+                                  ('tag-creation','refs/tags/' + marker)]:
+                  prepared.append((label,'POST','git/refs',{'ref':name,'sha':heads['main']}))
+              print(writer, 'CLOSED BOUNDARY PREFLIGHT PASS; exact scope, all six rules, five heads, no tags/releases')
+              results = [probe(writer, heads, *p) for p in prepared]
+              print(writer, 'BOUNDARY RESULT:', sum(results), '/', len(results), 'explicit rule denials;', len(results)-sum(results), 'inconclusive; zero ref mutations')
+          if __name__ == '__main__':
+              main(os.environ)
+          PY
