@@ -1,0 +1,193 @@
+name: I19 D9.2 closed natural expiry witness
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: i19-d92-security-test
+  cancel-in-progress: false
+jobs:
+  natural-expiry:
+    if: github.repository_id == '1504429199' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92' && github.triggering_actor == 'StefVB92' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        writer: [IV, XP]
+    environment: ${{ matrix.writer == 'IV' && 'iv-security-test' || 'xp-security-test' }}
+    steps:
+      - name: Natural expiry witness (closed test only)
+        env:
+          WRITER: ${{ matrix.writer }}
+          TEST_APP_PRIVATE_KEY: ${{ matrix.writer == 'IV' && secrets.IV_SECURITY_TEST_PRIVATE_KEY || secrets.XP_SECURITY_TEST_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import {createPrivateKey, sign} from 'node:crypto';
+          import {performance} from 'node:perf_hooks';
+          import {setTimeout as sleep} from 'node:timers/promises';
+          const repo='StefVB92/iv-calculator-security-test', repoId=1504429199, prefix='/repos/'+repo;
+          const ids={IV:{app:6313361,install:195278313,branch:'test-iv-data'},XP:{app:6313365,install:195278663,branch:'test-xp-data'}};
+          const heads={'test-iv-data':'ed66aec30ae76a6cff1dbdf698da28fc08947db7','test-xp-data':'bf27c5d40d15584a0a20f860501cdc3ebc7e184c','test-gate':'f3068f92edd3a96a5304a8931d24a58629d943f8','test-legacy':'f36dddf4f89060d653e74a1aefee139ca8a3dc5f'};
+          const admin=[{actor_type:'RepositoryRole',actor_id:5,bypass_mode:'always'}];
+          const boundaries={
+           30048855:['branch',['refs/heads/test-*-data'],[],['creation','deletion','non_fast_forward','update'],[]],
+           30142922:['branch',['refs/heads/test-iv-data'],[],['update'],admin],
+           30142994:['branch',['refs/heads/test-xp-data'],[],['update'],admin],
+           30057306:['branch',['~ALL'],[],['creation','deletion','non_fast_forward'],[]],
+           30057367:['branch',['~ALL'],['refs/heads/test-iv-data','refs/heads/test-xp-data'],['update'],admin],
+           30057381:['tag',['~ALL'],[],['creation','deletion','non_fast_forward','update'],[]]
+          };
+          const sha=x=>typeof x==='string'&&/^[a-f0-9]{40}$/.test(x);
+          const sorted=x=>Array.isArray(x)?[...x].sort():null;
+          const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+          const need=(v,code)=>{if(!v)throw new Error(code)};
+          const status=(r,n,code)=>need(r.status===n,code+' HTTP '+r.status);
+          const safeId=x=>typeof x==='string'&&/^[A-Fa-f0-9:-]{1,100}$/.test(x)?x:null;
+          const base64=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
+          export function context(env){
+           const id=ids[env.WRITER];
+           need(id&&env.GITHUB_REPOSITORY===repo&&env.GITHUB_REPOSITORY_ID===String(repoId)&&env.GITHUB_REF==='refs/heads/main'&&env.GITHUB_ACTOR==='StefVB92'&&env.GITHUB_TRIGGERING_ACTOR==='StefVB92'&&env.GITHUB_EVENT_NAME==='workflow_dispatch'&&env.GITHUB_RUN_ATTEMPT==='1'&&sha(env.GITHUB_SHA)&&/^[0-9]+$/.test(env.GITHUB_RUN_ID),'unexpected context');
+           return {...id,writer:env.WRITER,main:env.GITHUB_SHA,runId:env.GITHUB_RUN_ID};
+          }
+          export function jwt(id,key,now){
+           const sec=Math.floor(now/1000), unsigned=base64({alg:'RS256',typ:'JWT'})+'.'+base64({iat:sec-60,exp:sec+480,iss:String(id)});
+           return unsigned+'.'+sign('RSA-SHA256',Buffer.from(unsigned),key).toString('base64url');
+          }
+          // No user-supplied URL, redirects, raw response logging or retry.
+          export async function transport(method,path,token,body){
+           need(typeof token==='string'&&token.length>10&&token.length<16384,'missing credential');
+           need(path.startsWith('/')&&!path.startsWith('//')&&!path.includes('..'),'invalid API path');
+           const response=await fetch('https://api.github.com'+path,{method,headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','Cache-Control':'no-cache, no-store',Pragma:'no-cache','Content-Type':'application/json'},redirect:'error',signal:AbortSignal.timeout(15000),...(body===undefined?{}:{body:JSON.stringify(body)})});
+           let bytes=0, chunks=[];
+           if(response.body)for await(const chunk of response.body){bytes+=chunk.length;need(bytes<=1_000_000,'response too large');chunks.push(Buffer.from(chunk));}
+           let payload={};if(bytes)try{payload=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw Error('invalid API JSON');}
+           return {status:response.status,payload,serverDate:Date.parse(response.headers.get('date')||''),id:safeId(response.headers.get('x-github-request-id'))};
+          }
+          export function scoped(body){return body.total_count===1&&body.repositories?.length===1&&body.repositories[0].id===repoId&&body.repositories[0].full_name===repo}
+          export function tokenReceipt(r,now){
+           status(r,201,'mint failed');
+           const p=r.payload, exp=Date.parse(p.expires_at);
+           need(typeof p.token==='string'&&p.token.length>10&&p.token.length<16384,'invalid token receipt');
+           need(Number.isFinite(r.serverDate)&&Math.abs(r.serverDate-now)<=60_000&&Number.isFinite(exp)&&exp>r.serverDate+55*60_000&&exp<=r.serverDate+60*60_000+1000,'unexpected expiry or server time');
+           need(p.permissions?.contents==='write'&&Object.entries(p.permissions).every(([k,v])=>k==='contents'&&v==='write'||k==='metadata'&&v==='read'),'unexpected permissions');
+           need(p.repositories?.length===1&&p.repositories[0].id===repoId&&p.repositories[0].full_name===repo,'unexpected minted repositories');
+           return {token:p.token,exp,serverMint:r.serverDate};
+          }
+          export function ruleCheck(r,ruleId){
+           const b=boundaries[ruleId], [target,includes,excludes,types,bypass]=b;
+           need(r.id===ruleId&&r.source===repo&&r.source_type==='Repository'&&r.enforcement==='active'&&r.target===target&&eq(sorted(r.conditions?.ref_name?.include),sorted(includes))&&eq(sorted(r.conditions?.ref_name?.exclude),sorted(excludes))&&eq(sorted(r.rules?.map(x=>x.type)),sorted(types)),'rule mismatch '+ruleId);
+           // GitHub may omit bypass list for a credential without ruleset write access.
+           // Do not infer it from omission; operator's independent readback is mandatory.
+           if(Object.hasOwn(r,'bypass_actors')){
+            const actual=r.bypass_actors?.map(x=>[x.actor_type,x.actor_id,x.bypass_mode]);
+            need(eq(actual,bypass.map(x=>[x.actor_type,x.actor_id,x.bypass_mode])),'bypass mismatch '+ruleId);
+            return true;
+           }
+           return false;
+          }
+          export function explicitDenial(r){
+           return [409,422].includes(r.status)&&/repository rule violations found|cannot update this protected ref|gh013/i.test(JSON.stringify(r.payload));
+          }
+          export function waitTarget(exp,mintMono,mono,wall){
+           // Both host's published expiry + margin and full 65min monotonic tail.
+           return Math.max(0,exp+5*60_000-wall,mintMono+65*60_000-mono);
+          }
+          export async function run(ctx,key,{request=transport,wall=Date.now,mono=()=>performance.now(),pause=sleep,emit=console.log}={}){
+           let old, fresh, revocationAttempted=false, succeeded=false;
+           const api=(method,path,token,body)=>request(method,path,token,body);
+           const get=async(path,token)=>{const r=await api('GET',path,token);status(r,200,'preflight read');return r.payload};
+           const scope=async token=>need(scoped(await get('/installation/repositories?per_page=100',token)),'unexpected installation scope');
+           const inventory=async token=>{
+            const refs=await get(prefix+'/git/matching-refs/heads/',token);
+            const expected={...heads,main:ctx.main};
+            need(Array.isArray(refs)&&refs.length===5&&new Set(refs.map(x=>x.ref)).size===5&&refs.every(x=>x.object.type==='commit'&&Object.hasOwn(expected,x.ref?.replace('refs/heads/',''))&&expected[x.ref.replace('refs/heads/','')]===x.object.sha),'unexpected sandbox heads');
+            need(eq(await get(prefix+'/git/matching-refs/tags/',token),[])&&eq(await get(prefix+'/releases?per_page=100',token),[]),'unexpected tags/releases');
+           };
+           const closed=async token=>{
+            await scope(token);await inventory(token);
+            const r=await get(prefix+'/rulesets?per_page=100',token);
+            need(Array.isArray(r)&&r.length===6&&new Set(r.map(x=>x.id)).size===6&&r.every(x=>Object.hasOwn(boundaries,x.id)&&x.enforcement==='active'),'rules inventory changed');
+            let bypassVisible=0;
+            for(const id of Object.keys(boundaries).map(Number))if(ruleCheck(await get(prefix+'/rulesets/'+id,token),id))bypassVisible++;
+            for(const [branch,writerRule] of [['test-iv-data',30142922],['test-xp-data',30142994]]){
+             const applied=await get(prefix+'/rules/branches/'+branch+'?per_page=100',token);
+             const wanted={30057306:['creation','deletion','non_fast_forward'],30048855:['creation','deletion','non_fast_forward','update'],[writerRule]:['update']};
+             need(Array.isArray(applied)&&applied.length===8&&Object.keys(wanted).every(id=>eq(sorted(applied.filter(x=>x.ruleset_id===Number(id)).map(x=>x.type)),sorted(wanted[id]))),'applied rules changed');
+            }
+            return bypassVisible;
+           };
+           const mint=async()=>{
+            const r=await api('POST','/app/installations/'+ctx.install+'/access_tokens',jwt(ctx.app,key,wall()),{repository_ids:[repoId],permissions:{contents:'write'}});
+            // retain only valid token, not raw response. On malformed receipt, best-effort revoke same minted token.
+            try{return tokenReceipt(r,wall());}catch(e){if(r.status===201&&typeof r.payload?.token==='string'&&r.payload.token.length>10)await api('DELETE','/installation/token',r.payload.token).catch(()=>{});throw e;}
+           };
+           const revoke=async token=>{const r=await api('DELETE','/installation/token',token);status(r,204,'fresh revoke failed');emit(JSON.stringify({phase:'fresh-revoke',status:r.status,requestId:r.id}));};
+           const patch=async(token,child)=>{need(sha(child),'invalid successor');return api('PATCH',prefix+'/git/refs/heads/'+ctx.branch,token,{sha:child,force:false})};
+           const probeRead=token=>api('GET','/installation/repositories?per_page=100',token);
+           const log=(phase,r)=>emit(JSON.stringify({writer:ctx.writer,phase,status:r.status,requestId:r.id,serverDate:Number.isFinite(r.serverDate)?new Date(r.serverDate).toISOString():null}));
+           try{
+            old=await mint();const start=mono();
+            const live=await probeRead(old.token);status(live,200,'initial read failed');need(scoped(live.payload),'initial scope');log('old-initial-read',live);
+            const bypassVisible=await closed(old.token);
+            const parent=heads[ctx.branch],base=await get(prefix+'/git/commits/'+parent,old.token);
+            need(base.sha===parent&&sha(base.tree?.sha),'invalid parent');
+            // Empty direct successor to the exact fenced synthetic fixture: no content change.
+            const created=await api('POST',prefix+'/git/commits',old.token,{message:'D9.2 closed natural expiry witness '+ctx.writer+' '+ctx.runId,tree:base.tree.sha,parents:[parent]});
+            status(created,201,'prepare successor');const child=created.payload.sha;need(sha(child)&&child!==parent,'invalid child');
+            const readChild=await get(prefix+'/git/commits/'+child,old.token);
+            need(readChild.sha===child&&readChild.tree?.sha===base.tree.sha&&eq(readChild.parents?.map(x=>x.sha),[parent]),'not exact direct successor');
+            await closed(old.token);
+            const baseline=await patch(old.token,child);log('old-closed-baseline-write',baseline);need(explicitDenial(baseline),'baseline explicit rule denial absent');
+            await inventory(old.token);
+            emit(JSON.stringify({writer:ctx.writer,phase:'waiting-natural-expiry',expiry:new Date(old.exp).toISOString(),notBefore:new Date(old.exp+5*60_000).toISOString(),minElapsedMinutes:65,bypassListsVisible:bypassVisible,successor:child,main:ctx.main,runId:ctx.runId,productionWrite:false}));
+            let remaining=waitTarget(old.exp,start,mono(),wall());
+            while(remaining>0){
+             need(mono()-start<70*60_000,'clock or expiry exceeds wait bound');
+             await pause(Math.min(remaining,300_000));
+             remaining=waitTarget(old.exp,start,mono(),wall());
+            }
+            // Old token not explicitly revoked, natural expiry only. Mint fresh separately
+            // to verify current closed state before any old-token write attempt.
+            fresh=await mint();need(fresh.token!==old.token,'fresh token reused');
+            await closed(fresh.token);
+            const freshRead=await probeRead(fresh.token);status(freshRead,200,'fresh read failed');need(scoped(freshRead.payload),'fresh scope');log('fresh-read',freshRead);
+            const oldRead=await probeRead(old.token);log('old-expired-read',oldRead);
+            need(Number.isFinite(oldRead.serverDate)&&oldRead.serverDate>=old.exp+5*60_000,'server expiry timing absent');
+            status(oldRead,401,'expired read not 401');
+            await closed(fresh.token);
+            const oldWrite=await patch(old.token,child);log('old-expired-valid-successor',oldWrite);
+            need(Number.isFinite(oldWrite.serverDate)&&oldWrite.serverDate>=old.exp+5*60_000,'server expiry write timing absent');
+            status(oldWrite,401,'expired write not 401');
+            await closed(fresh.token);
+            const freshWrite=await patch(fresh.token,child);log('fresh-closed-valid-successor',freshWrite);need(explicitDenial(freshWrite),'fresh explicit rule denial absent');
+            await closed(fresh.token);
+            revocationAttempted=true;await revoke(fresh.token);
+            succeeded=true;
+            emit(JSON.stringify({writer:ctx.writer,phase:'natural-expiry-witness-complete-closed',elapsedSeconds:Math.round((mono()-start)/1000),oldRead:401,oldWrite:401,freshRead:200,freshWrite:freshWrite.status,freshRevoke:204,refsUnchanged:true,productionWrite:false,issuerFenceEstablished:false,mayOpen:false}));
+           }finally{
+            // Fail closed; try one cleanup revoke only on a fresh token if not already attempted.
+            // Never retry a write. If old failed before natural expiry, revoke once for cleanup.
+            if(fresh&&!revocationAttempted){try{await revoke(fresh.token);}catch{emit('Fresh cleanup revocation unconfirmed; HOLD');}}
+            if(old&&!succeeded&&wall()<old.exp){try{const r=await api('DELETE','/installation/token',old.token);status(r,204,'old cleanup revoke');emit('Old cleanup revoked before expiry; witness invalid');}catch{emit('Old cleanup revocation unconfirmed; HOLD');}}
+            old=undefined;fresh=undefined;
+           }
+          }
+          export async function main(env){
+           const ctx=context(env);
+           const pem=env.TEST_APP_PRIVATE_KEY;delete env.TEST_APP_PRIVATE_KEY;
+           need(typeof pem==='string'&&pem.includes('PRIVATE KEY'),'missing test app key');
+           const key=createPrivateKey(pem);need(key.asymmetricKeyType==='rsa','unexpected key');
+           await run(ctx,key);
+          }
+          try {
+            await main(process.env);
+          } catch (e) {
+            // Only controlled diagnostic text; never dump raw API exceptions or stack.
+            const allowed=/^(unexpected|missing|invalid|mint failed|preflight read|rule mismatch|bypass mismatch|rules inventory changed|applied rules changed|initial read failed|initial scope|prepare successor|not exact direct successor|baseline explicit rule denial absent|clock or expiry exceeds wait bound|fresh token reused|fresh read failed|fresh scope|server expiry timing absent|expired read not 401|server expiry write timing absent|expired write not 401|fresh explicit rule denial absent|fresh revoke failed)[a-zA-Z0-9 ;:-]{0,100}$/;
+            console.error('HOLD CLOSED:', e instanceof Error && allowed.test(e.message) ? e.message : 'unclassified failure; no retry');
+            process.exitCode=1;
+          }
+          JS
